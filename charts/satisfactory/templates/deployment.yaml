@@ -146,6 +146,12 @@ spec:
             - name: PORTAL_TITLE
               value: {{ .Values.portal.title | quote }}
             {{- end }}
+            {{- $onlinePioneersMode := lower (trim (.Values.portal.onlinePioneers | default "private" | toString)) }}
+            {{- if not (has $onlinePioneersMode (list "public" "private" "disabled")) }}
+              {{- fail (printf "Invalid portal.onlinePioneers value %q: must be one of \"public\", \"private\", or \"disabled\"" .Values.portal.onlinePioneers) }}
+            {{- end }}
+            - name: PORTAL_ONLINE_PIONEERS
+              value: {{ $onlinePioneersMode | quote }}
             {{- if .Values.portal.frmApiUrl }}
             - name: FRM_API_URL
               value: {{ .Values.portal.frmApiUrl | quote }}

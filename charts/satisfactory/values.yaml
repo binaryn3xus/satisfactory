@@ -126,6 +126,11 @@ portal:
   port: 8081
   # Mount /config as readOnly in portal container (set to true to block save writes)
   readOnly: false
+  # Default Online Pioneers tracking & visibility mode (can also be changed live in /admin):
+  #   "private"  - (Default) Hide all player data from the public portal & /status.json; show only in /admin (+ Prometheus metrics)
+  #   "public"   - Show Online Pioneers & Recently Seen on both the public portal and /admin (+ Prometheus metrics)
+  #   "disabled" - Disable player tracking completely (skips FactoryGame.log & FRM player queries and omits player metrics)
+  onlinePioneers: "private"
   # Optional FicsitRemoteMonitoring (FRM) endpoint if FRM mod is installed.
   # Note: FRM listens on port 8080 by default, so portal defaults to 8081 to prevent port collisions.
   frmApiUrl: ""

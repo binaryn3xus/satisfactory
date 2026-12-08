@@ -163,20 +163,34 @@ func ParseLogPioneers(logPath string) (online []Pioneer, recent []Pioneer) {
 // CollectSnapshot gathers the unified server + pioneer status from the HTTPS API,
 // FactoryGame.log, and optional FicsitRemoteMonitoring (FRM) endpoint.
 func CollectSnapshot(ctx context.Context, apiClient *api.Client, logPath string, frmBaseURL string, maxPlayersFallback int) Snapshot {
+	return CollectSnapshotWithOptions(ctx, apiClient, logPath, frmBaseURL, maxPlayersFallback, true)
+}
+
+// CollectSnapshotWithOptions gathers server status and, when trackPlayers is true,
+// parses FactoryGame.log and optional FRM /getPlayer telemetry for active/recent pioneers.
+// When trackPlayers is false, no log or FRM player queries are executed and all player fields remain zero/empty.
+func CollectSnapshotWithOptions(ctx context.Context, apiClient *api.Client, logPath string, frmBaseURL string, maxPlayersFallback int, trackPlayers bool) Snapshot {
 	snap := Snapshot{
 		StatusLabel: "Offline",
-		PlayerLimit: maxPlayersFallback,
+	}
+	if trackPlayers {
+		snap.PlayerLimit = maxPlayersFallback
 	}
 
-	onlineLog, recentLog := ParseLogPioneers(logPath)
+	var onlineLog, recentLog []Pioneer
+	if trackPlayers {
+		onlineLog, recentLog = ParseLogPioneers(logPath)
+	}
 
 	if apiClient != nil {
 		if state, err := apiClient.QueryServerState(ctx); err == nil && state != nil {
 			snap.ServerOnline = true
 			snap.ActiveSessionName = state.ActiveSessionName
-			snap.NumConnectedPlayers = state.NumConnectedPlayers
-			if state.PlayerLimit > 0 {
-				snap.PlayerLimit = state.PlayerLimit
+			if trackPlayers {
+				snap.NumConnectedPlayers = state.NumConnectedPlayers
+				if state.PlayerLimit > 0 {
+					snap.PlayerLimit = state.PlayerLimit
+				}
 			}
 			snap.TechTier = state.TechTier
 			snap.GamePhase = state.GamePhase
@@ -195,7 +209,7 @@ func CollectSnapshot(ctx context.Context, apiClient *api.Client, logPath string,
 
 			// Self-healing reconciliation: if the authoritative server state reports 0 connected players,
 			// move any stale log-tracked online players into RecentPioneers.
-			if state.NumConnectedPlayers == 0 && len(onlineLog) > 0 {
+			if trackPlayers && state.NumConnectedPlayers == 0 && len(onlineLog) > 0 {
 				for _, p := range onlineLog {
 					p.Online = false
 					recentLog = append([]Pioneer{p}, recentLog...)
@@ -208,17 +222,19 @@ func CollectSnapshot(ctx context.Context, apiClient *api.Client, logPath string,
 		}
 	}
 
-	snap.OnlinePioneers = onlineLog
-	if len(recentLog) > 8 {
-		recentLog = recentLog[:8]
+	if trackPlayers {
+		snap.OnlinePioneers = onlineLog
+		if len(recentLog) > 8 {
+			recentLog = recentLog[:8]
+		}
+		snap.RecentPioneers = recentLog
 	}
-	snap.RecentPioneers = recentLog
 
 	// Optional FicsitRemoteMonitoring (FRM) enrichment
 	if frmBaseURL != "" {
-		if frmPioneers, power, ok := queryFRM(ctx, frmBaseURL); ok {
+		if frmPioneers, power, ok := queryFRM(ctx, frmBaseURL, trackPlayers); ok {
 			snap.FRMConnected = true
-			if len(frmPioneers) > 0 {
+			if trackPlayers && len(frmPioneers) > 0 {
 				snap.OnlinePioneers = frmPioneers
 				snap.NumConnectedPlayers = len(frmPioneers)
 			}
@@ -226,7 +242,7 @@ func CollectSnapshot(ctx context.Context, apiClient *api.Client, logPath string,
 		}
 	}
 
-	if snap.ServerOnline && snap.NumConnectedPlayers == 0 && len(snap.OnlinePioneers) > 0 && apiClient == nil {
+	if trackPlayers && snap.ServerOnline && snap.NumConnectedPlayers == 0 && len(snap.OnlinePioneers) > 0 && apiClient == nil {
 		snap.NumConnectedPlayers = len(snap.OnlinePioneers)
 	}
 
@@ -242,49 +258,54 @@ type frmPlayer struct {
 }
 
 type frmPowerCircuit struct {
-	PowerProduction float64 `json:"PowerProduction"`
-	PowerConsumed   float64 `json:"PowerConsumed"`
+	PowerProduction  float64 `json:"PowerProduction"`
+	PowerConsumed    float64 `json:"PowerConsumed"`
 	PowerMaxConsumed float64 `json:"PowerMaxConsumed"`
 }
 
-func queryFRM(ctx context.Context, baseURL string) ([]Pioneer, *PowerSummary, bool) {
+func queryFRM(ctx context.Context, baseURL string, trackPlayers bool) ([]Pioneer, *PowerSummary, bool) {
 	baseURL = strings.TrimRight(baseURL, "/")
 	client := &http.Client{Timeout: 2 * time.Second}
 
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, baseURL+"/getPlayer", nil)
-	if err != nil {
-		return nil, nil, false
-	}
-	resp, err := client.Do(req)
-	if err != nil {
-		return nil, nil, false
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		return nil, nil, false
-	}
-
-	var rawPlayers []frmPlayer
-	if err := json.NewDecoder(resp.Body).Decode(&rawPlayers); err != nil {
-		return nil, nil, false
-	}
-
 	var online []Pioneer
-	for _, rp := range rawPlayers {
-		name := strings.TrimSpace(rp.PlayerName)
-		if name == "" {
-			name = strings.TrimSpace(rp.Name)
+	connected := false
+
+	if trackPlayers {
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, baseURL+"/getPlayer", nil)
+		if err != nil {
+			return nil, nil, false
 		}
-		if name == "" || !rp.Online {
-			continue
+		resp, err := client.Do(req)
+		if err != nil {
+			return nil, nil, false
 		}
-		online = append(online, Pioneer{
-			Name:   name,
-			Online: true,
-			Ping:   rp.Ping,
-			Health: rp.PlayerHP,
-			Source: "frm",
-		})
+		defer resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			return nil, nil, false
+		}
+
+		var rawPlayers []frmPlayer
+		if err := json.NewDecoder(resp.Body).Decode(&rawPlayers); err != nil {
+			return nil, nil, false
+		}
+		connected = true
+
+		for _, rp := range rawPlayers {
+			name := strings.TrimSpace(rp.PlayerName)
+			if name == "" {
+				name = strings.TrimSpace(rp.Name)
+			}
+			if name == "" || !rp.Online {
+				continue
+			}
+			online = append(online, Pioneer{
+				Name:   name,
+				Online: true,
+				Ping:   rp.Ping,
+				Health: rp.PlayerHP,
+				Source: "frm",
+			})
+		}
 	}
 
 	var power *PowerSummary
@@ -292,17 +313,20 @@ func queryFRM(ctx context.Context, baseURL string) ([]Pioneer, *PowerSummary, bo
 	if err == nil {
 		if pResp, err := client.Do(pReq); err == nil {
 			defer pResp.Body.Close()
-			var circuits []frmPowerCircuit
-			if pResp.StatusCode == http.StatusOK && json.NewDecoder(pResp.Body).Decode(&circuits) == nil && len(circuits) > 0 {
-				power = &PowerSummary{}
-				for _, c := range circuits {
-					power.TotalProductionMW += c.PowerProduction
-					power.TotalConsumptionMW += c.PowerConsumed
-					power.MaxConsumptionMW += c.PowerMaxConsumed
+			if pResp.StatusCode == http.StatusOK {
+				connected = true
+				var circuits []frmPowerCircuit
+				if json.NewDecoder(pResp.Body).Decode(&circuits) == nil && len(circuits) > 0 {
+					power = &PowerSummary{}
+					for _, c := range circuits {
+						power.TotalProductionMW += c.PowerProduction
+						power.TotalConsumptionMW += c.PowerConsumed
+						power.MaxConsumptionMW += c.PowerMaxConsumed
+					}
 				}
 			}
 		}
 	}
 
-	return online, power, true
+	return online, power, connected
 }

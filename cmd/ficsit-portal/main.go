@@ -14,6 +14,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/binaryn3xus/satisfactory/internal/api"
@@ -23,25 +24,55 @@ import (
 	"github.com/binaryn3xus/satisfactory/internal/saves"
 )
 
+const (
+	PioneersModePublic   = "public"
+	PioneersModePrivate  = "private"
+	PioneersModeDisabled = "disabled"
+)
+
+func parsePioneersMode(raw string) (string, bool) {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case PioneersModePublic:
+		return PioneersModePublic, true
+	case PioneersModePrivate:
+		return PioneersModePrivate, true
+	case PioneersModeDisabled:
+		return PioneersModeDisabled, true
+	default:
+		return "", false
+	}
+}
+
+type persistedPortalSettings struct {
+	OnlinePioneersMode string `json:"online_pioneers_mode,omitempty"`
+	UpdatedAt          string `json:"updated_at,omitempty"`
+}
+
 type PortalConfig struct {
-	Port           string
-	ServerName     string
-	ProfileName    string
-	SavesDir       string
-	BlueprintsDir  string
-	GamefilesDir   string
-	LogFile        string
-	ServerAPIURL   string
-	ServerAPIToken string
-	FRMAPIURL      string
-	MaxPlayers     int
-	ClientOnlyMods []mods.ModSpec
-	AdminPassword  string
+	Port               string
+	ServerName         string
+	ProfileName        string
+	SavesDir           string
+	BlueprintsDir      string
+	GamefilesDir       string
+	LogFile            string
+	ServerAPIURL       string
+	ServerAPIToken     string
+	FRMAPIURL          string
+	MaxPlayers         int
+	ClientOnlyMods     []mods.ModSpec
+	AdminPassword      string
+	OnlinePioneersMode string
+	SettingsFile       string
 }
 
 type PortalServer struct {
-	cfg       PortalConfig
-	apiClient *api.Client
+	cfg                PortalConfig
+	apiClient          *api.Client
+	settingsMu         sync.RWMutex
+	defaultPioneerMode string
+	activePioneerMode  string
+	hasPersistedMode   bool
 }
 
 const faviconSVG = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
@@ -90,6 +121,7 @@ func main() {
 		slog.String("blueprints_dir", cfg.BlueprintsDir),
 		slog.String("gamefiles_dir", cfg.GamefilesDir),
 		slog.String("profile_name", cfg.ProfileName),
+		slog.String("online_pioneers", srv.onlinePioneersMode()),
 	)
 
 	httpServer := &http.Server{
@@ -129,33 +161,133 @@ func loadConfigFromEnv() PortalConfig {
 	}
 
 	clientOnlySpecs, _ := mods.ParseModList(os.Getenv("MODS_CLIENT_ONLY"))
+	savesDir := envOr("SAVES_DIR", "/config/saved/server")
+
+	rawPioneersMode := envOr("PORTAL_ONLINE_PIONEERS", envOr("PORTAL_PIONEERS_VISIBILITY", PioneersModePrivate))
+	pioneersMode, ok := parsePioneersMode(rawPioneersMode)
+	if !ok {
+		slog.Warn("invalid PORTAL_ONLINE_PIONEERS mode, defaulting to private", slog.String("value", rawPioneersMode))
+		pioneersMode = PioneersModePrivate
+	}
 
 	return PortalConfig{
-		Port:           envOr("PORTAL_PORT", envOr("PORT", "8081")),
-		ServerName:     serverName,
-		ProfileName:    profileName,
-		SavesDir:       envOr("SAVES_DIR", "/config/saved/server"),
-		BlueprintsDir:  envOr("BLUEPRINTS_DIR", "/config/saved/blueprints"),
-		GamefilesDir:   gamefilesDir,
-		LogFile:        logFile,
-		ServerAPIURL:   serverAPIURL,
-		ServerAPIToken: os.Getenv("SERVER_API_TOKEN"),
-		FRMAPIURL:      os.Getenv("FRM_API_URL"),
-		MaxPlayers:     maxPlayers,
-		ClientOnlyMods: clientOnlySpecs,
-		AdminPassword:  envOr("PORTAL_ADMIN_PASSWORD", envOr("ADMIN_PASSWORD", "")),
+		Port:               envOr("PORTAL_PORT", envOr("PORT", "8081")),
+		ServerName:         serverName,
+		ProfileName:        profileName,
+		SavesDir:           savesDir,
+		BlueprintsDir:      envOr("BLUEPRINTS_DIR", "/config/saved/blueprints"),
+		GamefilesDir:       gamefilesDir,
+		LogFile:            logFile,
+		ServerAPIURL:       serverAPIURL,
+		ServerAPIToken:     os.Getenv("SERVER_API_TOKEN"),
+		FRMAPIURL:          os.Getenv("FRM_API_URL"),
+		MaxPlayers:         maxPlayers,
+		ClientOnlyMods:     clientOnlySpecs,
+		AdminPassword:      envOr("PORTAL_ADMIN_PASSWORD", envOr("ADMIN_PASSWORD", "")),
+		OnlinePioneersMode: pioneersMode,
+		SettingsFile:       envOr("PORTAL_SETTINGS_FILE", filepath.Join(filepath.Dir(savesDir), "portal-settings.json")),
 	}
 }
 
 func NewPortalServer(cfg PortalConfig) *PortalServer {
+	defaultMode := PioneersModePrivate
+	if strings.TrimSpace(cfg.OnlinePioneersMode) != "" {
+		if parsed, ok := parsePioneersMode(cfg.OnlinePioneersMode); ok {
+			defaultMode = parsed
+		} else {
+			slog.Warn("invalid OnlinePioneersMode in config, defaulting to private", slog.String("value", cfg.OnlinePioneersMode))
+		}
+	}
+	cfg.OnlinePioneersMode = defaultMode
+	if cfg.SettingsFile == "" && cfg.SavesDir != "" {
+		cfg.SettingsFile = filepath.Join(filepath.Dir(cfg.SavesDir), "portal-settings.json")
+	}
+
 	var apiClient *api.Client
 	if cfg.ServerAPIURL != "" {
 		apiClient = api.NewClient(cfg.ServerAPIURL, cfg.ServerAPIToken)
 	}
-	return &PortalServer{
-		cfg:       cfg,
-		apiClient: apiClient,
+
+	srv := &PortalServer{
+		cfg:                cfg,
+		apiClient:          apiClient,
+		defaultPioneerMode: defaultMode,
+		activePioneerMode:  defaultMode,
 	}
+	srv.loadPersistedSettings()
+	return srv
+}
+
+func (s *PortalServer) loadPersistedSettings() {
+	if s.cfg.SettingsFile == "" {
+		return
+	}
+	raw, err := os.ReadFile(s.cfg.SettingsFile)
+	if err != nil {
+		return
+	}
+	var disk persistedPortalSettings
+	if err := json.Unmarshal(raw, &disk); err != nil {
+		slog.Warn("failed to parse portal settings file", slog.String("path", s.cfg.SettingsFile), slog.Any("error", err))
+		return
+	}
+	if mode, ok := parsePioneersMode(disk.OnlinePioneersMode); ok {
+		s.settingsMu.Lock()
+		s.activePioneerMode = mode
+		s.hasPersistedMode = true
+		s.settingsMu.Unlock()
+	}
+}
+
+func (s *PortalServer) onlinePioneersMode() string {
+	s.settingsMu.RLock()
+	defer s.settingsMu.RUnlock()
+	return s.activePioneerMode
+}
+
+func (s *PortalServer) onlinePioneersSettingsInfo() (active string, defaultMode string, persisted bool) {
+	s.settingsMu.RLock()
+	defer s.settingsMu.RUnlock()
+	return s.activePioneerMode, s.defaultPioneerMode, s.hasPersistedMode
+}
+
+func (s *PortalServer) setOnlinePioneersMode(rawMode string) (string, error) {
+	mode, ok := parsePioneersMode(rawMode)
+	if !ok {
+		return "", fmt.Errorf("invalid online_pioneers_mode %q (must be public, private, or disabled)", rawMode)
+	}
+
+	if s.cfg.SettingsFile != "" {
+		payload := persistedPortalSettings{
+			OnlinePioneersMode: mode,
+			UpdatedAt:          time.Now().UTC().Format(time.RFC3339),
+		}
+		encoded, err := json.MarshalIndent(payload, "", "  ")
+		if err != nil {
+			return "", err
+		}
+		dir := filepath.Dir(s.cfg.SettingsFile)
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			return "", fmt.Errorf("failed to prepare settings directory: %w", err)
+		}
+		tmpFile := s.cfg.SettingsFile + ".tmp"
+		if err := os.WriteFile(tmpFile, encoded, 0o644); err != nil {
+			return "", fmt.Errorf("failed to write portal settings (check if /config is mounted readOnly): %w", err)
+		}
+		if err := os.Rename(tmpFile, s.cfg.SettingsFile); err != nil {
+			_ = os.Remove(tmpFile)
+			if werr := os.WriteFile(s.cfg.SettingsFile, encoded, 0o644); werr != nil {
+				return "", fmt.Errorf("failed to persist portal settings: %w", werr)
+			}
+		}
+	}
+
+	s.settingsMu.Lock()
+	s.activePioneerMode = mode
+	s.hasPersistedMode = s.cfg.SettingsFile != ""
+	s.settingsMu.Unlock()
+
+	return mode, nil
 }
 
 func (s *PortalServer) Routes() http.Handler {
@@ -203,6 +335,14 @@ func (s *PortalServer) handleRequest(w http.ResponseWriter, r *http.Request) {
 
 	case "/admin/api/load-game":
 		s.handleAdminLoadGame(w, r)
+		return
+
+	case "/admin/api/settings":
+		s.handleAdminSettings(w, r)
+		return
+
+	case "/admin/api/status":
+		s.handleAdminStatus(w, r, sendBody)
 		return
 
 	case "/healthz", "/health":
@@ -298,11 +438,43 @@ func (s *PortalServer) writeJSON(w http.ResponseWriter, status int, payload any,
 	s.writeBytes(w, status, "application/json; charset=utf-8", body, sendBody)
 }
 
+type publicRedactedStatus struct {
+	ServerOnline      bool                  `json:"server_online"`
+	StatusLabel       string                `json:"status_label"`
+	ActiveSessionName string                `json:"active_session_name"`
+	TechTier          int                   `json:"tech_tier"`
+	GamePhase         string                `json:"game_phase"`
+	AverageTickRate   float64               `json:"average_tick_rate"`
+	IsGameRunning     bool                  `json:"is_game_running"`
+	IsGamePaused      bool                  `json:"is_game_paused"`
+	FRMConnected      bool                  `json:"frm_connected"`
+	Power             *players.PowerSummary `json:"power,omitempty"`
+}
+
 func (s *PortalServer) handleStatusJSON(w http.ResponseWriter, r *http.Request, sendBody bool) {
 	ctx, cancel := context.WithTimeout(r.Context(), 3*time.Second)
 	defer cancel()
-	snap := players.CollectSnapshot(ctx, s.apiClient, s.cfg.LogFile, s.cfg.FRMAPIURL, s.cfg.MaxPlayers)
-	s.writeJSON(w, http.StatusOK, snap, sendBody)
+
+	mode := s.onlinePioneersMode()
+	if mode == PioneersModePublic {
+		snap := players.CollectSnapshotWithOptions(ctx, s.apiClient, s.cfg.LogFile, s.cfg.FRMAPIURL, s.cfg.MaxPlayers, true)
+		s.writeJSON(w, http.StatusOK, snap, sendBody)
+		return
+	}
+
+	snap := players.CollectSnapshotWithOptions(ctx, s.apiClient, s.cfg.LogFile, s.cfg.FRMAPIURL, s.cfg.MaxPlayers, false)
+	s.writeJSON(w, http.StatusOK, publicRedactedStatus{
+		ServerOnline:      snap.ServerOnline,
+		StatusLabel:       snap.StatusLabel,
+		ActiveSessionName: snap.ActiveSessionName,
+		TechTier:          snap.TechTier,
+		GamePhase:         snap.GamePhase,
+		AverageTickRate:   snap.AverageTickRate,
+		IsGameRunning:     snap.IsGameRunning,
+		IsGamePaused:      snap.IsGamePaused,
+		FRMConnected:      snap.FRMConnected,
+		Power:             snap.Power,
+	}, sendBody)
 }
 
 func (s *PortalServer) handleModsJSON(w http.ResponseWriter, sendBody bool) {
@@ -383,7 +555,9 @@ func (s *PortalServer) handleMetrics(w http.ResponseWriter, r *http.Request, sen
 	ctx, cancel := context.WithTimeout(r.Context(), 3*time.Second)
 	defer cancel()
 
-	snap := players.CollectSnapshot(ctx, s.apiClient, s.cfg.LogFile, s.cfg.FRMAPIURL, s.cfg.MaxPlayers)
+	mode := s.onlinePioneersMode()
+	trackPlayers := mode == PioneersModePublic || mode == PioneersModePrivate
+	snap := players.CollectSnapshotWithOptions(ctx, s.apiClient, s.cfg.LogFile, s.cfg.FRMAPIURL, s.cfg.MaxPlayers, trackPlayers)
 	modsList, _, gameVersion := mods.InspectInstalledMods(s.cfg.GamefilesDir, s.cfg.ProfileName)
 	saveList, _ := saves.ListSaves(s.cfg.SavesDir)
 	bpList, _ := blueprints.ListBlueprints(s.cfg.BlueprintsDir)
@@ -412,13 +586,15 @@ func (s *PortalServer) handleMetrics(w http.ResponseWriter, r *http.Request, sen
 	fmt.Fprintf(&b, "# TYPE satisfactory_tick_rate gauge\n")
 	fmt.Fprintf(&b, "satisfactory_tick_rate %.2f\n", snap.AverageTickRate)
 
-	fmt.Fprintf(&b, "# HELP satisfactory_players_online Number of currently connected pioneers.\n")
-	fmt.Fprintf(&b, "# TYPE satisfactory_players_online gauge\n")
-	fmt.Fprintf(&b, "satisfactory_players_online %d\n", snap.NumConnectedPlayers)
+	if trackPlayers {
+		fmt.Fprintf(&b, "# HELP satisfactory_players_online Number of currently connected pioneers.\n")
+		fmt.Fprintf(&b, "# TYPE satisfactory_players_online gauge\n")
+		fmt.Fprintf(&b, "satisfactory_players_online %d\n", snap.NumConnectedPlayers)
 
-	fmt.Fprintf(&b, "# HELP satisfactory_player_limit Maximum player capacity configured on the server.\n")
-	fmt.Fprintf(&b, "# TYPE satisfactory_player_limit gauge\n")
-	fmt.Fprintf(&b, "satisfactory_player_limit %d\n", snap.PlayerLimit)
+		fmt.Fprintf(&b, "# HELP satisfactory_player_limit Maximum player capacity configured on the server.\n")
+		fmt.Fprintf(&b, "# TYPE satisfactory_player_limit gauge\n")
+		fmt.Fprintf(&b, "satisfactory_player_limit %d\n", snap.PlayerLimit)
+	}
 
 	fmt.Fprintf(&b, "# HELP satisfactory_tech_tier Highest unlocked HUB tech tier.\n")
 	fmt.Fprintf(&b, "# TYPE satisfactory_tech_tier gauge\n")
@@ -515,35 +691,15 @@ func (s *PortalServer) handleDashboard(w http.ResponseWriter, r *http.Request, s
 	}
 	baseURL := fmt.Sprintf("%s://%s", proto, host)
 
-	snap := players.CollectSnapshot(ctx, s.apiClient, s.cfg.LogFile, s.cfg.FRMAPIURL, s.cfg.MaxPlayers)
+	pioneersMode := s.onlinePioneersMode()
+	showPublicPioneers := pioneersMode == PioneersModePublic
+
+	snap := players.CollectSnapshotWithOptions(ctx, s.apiClient, s.cfg.LogFile, s.cfg.FRMAPIURL, s.cfg.MaxPlayers, showPublicPioneers)
 	modsList, _, gameVersion := mods.InspectInstalledMods(s.cfg.GamefilesDir, s.cfg.ProfileName)
 	bpList, _ := blueprints.ListBlueprints(s.cfg.BlueprintsDir)
 
 	if len(saveList) > 0 && saveList[0].BuildVersion > 0 && gameVersion == 517554 {
 		gameVersion = int(saveList[0].BuildVersion)
-	}
-
-	// Build Pioneer Badges
-	var pioneerHTML strings.Builder
-	if len(snap.OnlinePioneers) > 0 {
-		for _, p := range snap.OnlinePioneers {
-			extra := ""
-			if p.Ping > 0 {
-				extra = fmt.Sprintf(" • %dms", p.Ping)
-			}
-			fmt.Fprintf(&pioneerHTML, `<span class="pioneer-pill online">🟢 %s%s</span>`, html.EscapeString(p.Name), extra)
-		}
-	} else {
-		pioneerHTML.WriteString(`<span class="text-muted">No pioneers currently connected</span>`)
-	}
-
-	var recentHTML strings.Builder
-	for _, p := range snap.RecentPioneers {
-		when := ""
-		if p.LastEvent != "" {
-			when = fmt.Sprintf(" (%s)", html.EscapeString(p.LastEvent))
-		}
-		fmt.Fprintf(&recentHTML, `<span class="pioneer-pill recent">⚪ %s%s</span>`, html.EscapeString(p.Name), when)
 	}
 
 	statusClass := "status-offline"
@@ -565,6 +721,65 @@ func (s *PortalServer) handleDashboard(w http.ResponseWriter, r *http.Request, s
 	}
 	if sessionDisplay == "" {
 		sessionDisplay = s.cfg.ServerName
+	}
+
+	var headerPioneersBadgeHTML string
+	var telemetryBarHTML string
+	if showPublicPioneers {
+		var pioneerHTML strings.Builder
+		if len(snap.OnlinePioneers) > 0 {
+			for _, p := range snap.OnlinePioneers {
+				extra := ""
+				if p.Ping > 0 {
+					extra = fmt.Sprintf(" • %dms", p.Ping)
+				}
+				fmt.Fprintf(&pioneerHTML, `<span class="pioneer-pill online">🟢 %s%s</span>`, html.EscapeString(p.Name), extra)
+			}
+		} else {
+			pioneerHTML.WriteString(`<span class="text-muted">No pioneers currently connected</span>`)
+		}
+
+		var recentHTML strings.Builder
+		for _, p := range snap.RecentPioneers {
+			when := ""
+			if p.LastEvent != "" {
+				when = fmt.Sprintf(" (%s)", html.EscapeString(p.LastEvent))
+			}
+			fmt.Fprintf(&recentHTML, `<span class="pioneer-pill recent">⚪ %s%s</span>`, html.EscapeString(p.Name), when)
+		}
+
+		recentRowHTML := ""
+		if recentHTML.Len() > 0 {
+			recentRowHTML = fmt.Sprintf(`<div class="telemetry-row"><div class="pioneer-list"><span class="text-muted">Recently Seen:</span> %s</div></div>`, recentHTML.String())
+		}
+
+		headerPioneersBadgeHTML = fmt.Sprintf(`<span class="badge">%d / %d Pioneers</span>`, snap.NumConnectedPlayers, snap.PlayerLimit)
+		telemetryBarHTML = fmt.Sprintf(`
+		<div class="telemetry-bar">
+			<div class="telemetry-row">
+				<div class="pioneer-list">
+					<strong>👷 Online Pioneers:</strong>
+					%s
+				</div>
+				<div class="text-muted">Session: <strong>%s</strong> &bull; Tier %d</div>
+			</div>
+			%s
+		</div>`,
+			pioneerHTML.String(),
+			html.EscapeString(sessionDisplay),
+			snap.TechTier,
+			recentRowHTML,
+		)
+	} else {
+		telemetryBarHTML = fmt.Sprintf(`
+		<div class="telemetry-bar">
+			<div class="telemetry-row">
+				<div class="text-muted">Session: <strong>%s</strong> &bull; Tier %d</div>
+			</div>
+		</div>`,
+			html.EscapeString(sessionDisplay),
+			snap.TechTier,
+		)
 	}
 
 	// Mod Section (only rendered if mods or client-only mods are present)
@@ -1182,21 +1397,12 @@ func (s *PortalServer) handleDashboard(w http.ResponseWriter, r *http.Request, s
 				<span class="status-badge %s">%s</span>
 				<span class="badge">Build CL-%d</span>
 				<span class="badge">TPS: %s</span>
-				<span class="badge">%d / %d Pioneers</span>
+				%s
 				<a href="/admin" class="btn btn-secondary" style="font-size:0.82rem; padding:0.35rem 0.75rem; text-decoration:none; margin-left:0.35rem;">🔒 Admin</a>
 			</div>
 		</header>
 
-		<div class="telemetry-bar">
-			<div class="telemetry-row">
-				<div class="pioneer-list">
-					<strong>👷 Online Pioneers:</strong>
-					%s
-				</div>
-				<div class="text-muted">Session: <strong>%s</strong> &bull; Tier %d</div>
-			</div>
-			%s
-		</div>
+		%s
 
 		%s
 		%s
@@ -1236,17 +1442,8 @@ func (s *PortalServer) handleDashboard(w http.ResponseWriter, r *http.Request, s
 		html.EscapeString(snap.StatusLabel),
 		gameVersion,
 		html.EscapeString(tpsDisplay),
-		snap.NumConnectedPlayers,
-		snap.PlayerLimit,
-		pioneerHTML.String(),
-		html.EscapeString(sessionDisplay),
-		snap.TechTier,
-		func() string {
-			if recentHTML.Len() == 0 {
-				return ""
-			}
-			return fmt.Sprintf(`<div class="telemetry-row"><div class="pioneer-list"><span class="text-muted">Recently Seen:</span> %s</div></div>`, recentHTML.String())
-		}(),
+		headerPioneersBadgeHTML,
+		telemetryBarHTML,
 		modCardHTML,
 		latestCardHTML,
 		modTableHTML,

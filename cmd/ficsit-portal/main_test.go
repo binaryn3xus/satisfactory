@@ -114,12 +114,15 @@ func TestPortalEndpoints(t *testing.T) {
 		t.Fatalf("unexpected /metrics output: %s", rec.Body.String())
 	}
 
-	// 6. Dashboard /
+	// 6. Dashboard / (defaults to private mode when OnlinePioneersMode is unset: hides player names publicly)
 	rec = httptest.NewRecorder()
 	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/", nil))
 	body := rec.Body.String()
-	if rec.Code != http.StatusOK || !strings.Contains(body, "BinaryNexus") || !strings.Contains(body, "MotorFactory") || !strings.Contains(body, "2h 00m") {
-		t.Fatalf("dashboard missing expected pioneer, blueprint, or playtime content")
+	if rec.Code != http.StatusOK || !strings.Contains(body, "MotorFactory") || !strings.Contains(body, "2h 00m") {
+		t.Fatalf("dashboard missing expected blueprint or playtime content")
+	}
+	if strings.Contains(body, "BinaryNexus") {
+		t.Fatalf("dashboard should hide pioneer names by default (private mode)")
 	}
 	if !strings.Contains(body, `<link rel="icon" type="image/svg+xml" href="/favicon.svg">`) {
 		t.Fatalf("dashboard missing favicon link tag")
@@ -156,14 +159,14 @@ func TestPortalEndpoints(t *testing.T) {
 		t.Fatalf("expected FicsitInspector in /inspector-v4.js bundle")
 	}
 
-	// 9. /admin route in open mode (no password)
+	// 9. /admin route in open mode (no password) — shows online pioneers in default private mode
 	arec := httptest.NewRecorder()
 	handler.ServeHTTP(arec, httptest.NewRequest(http.MethodGet, "/admin", nil))
 	if arec.Code != http.StatusOK {
 		t.Fatalf("expected 200 on /admin in open mode, got %d", arec.Code)
 	}
-	if !strings.Contains(arec.Body.String(), "Admin Control Center") {
-		t.Fatalf("expected Admin Control Center in /admin body")
+	if !strings.Contains(arec.Body.String(), "Admin Control Center") || !strings.Contains(arec.Body.String(), "BinaryNexus") {
+		t.Fatalf("expected Admin Control Center and online pioneer BinaryNexus in /admin body")
 	}
 }
 
@@ -312,5 +315,191 @@ func TestLoadConfigFromEnv(t *testing.T) {
 	}
 	if cfg2.ProfileName != "my-profile" {
 		t.Fatalf("expected profile 'my-profile', got %s", cfg2.ProfileName)
+	}
+	if cfg2.OnlinePioneersMode != PioneersModePrivate {
+		t.Fatalf("expected default online pioneers mode 'private', got %s", cfg2.OnlinePioneersMode)
+	}
+
+	t.Setenv("PORTAL_ONLINE_PIONEERS", "public")
+	cfg3 := loadConfigFromEnv()
+	if cfg3.OnlinePioneersMode != PioneersModePublic {
+		t.Fatalf("expected online pioneers mode 'public', got %s", cfg3.OnlinePioneersMode)
+	}
+
+	// Invalid value warns and falls back to private
+	t.Setenv("PORTAL_ONLINE_PIONEERS", "not-a-valid-mode")
+	cfgInvalid := loadConfigFromEnv()
+	if cfgInvalid.OnlinePioneersMode != PioneersModePrivate {
+		t.Fatalf("expected invalid PORTAL_ONLINE_PIONEERS to fall back to 'private', got %s", cfgInvalid.OnlinePioneersMode)
+	}
+}
+
+func TestOnlinePioneersModesAndPersistence(t *testing.T) {
+	tmp := t.TempDir()
+	savesDir := filepath.Join(tmp, "saved", "server")
+	logDir := filepath.Join(tmp, "gamefiles", "FactoryGame", "Saved", "Logs")
+	for _, d := range []string{savesDir, logDir} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	writeTestSave(t, savesDir, "UNSC-Foundry_autosave_0.sav", "UNSC-Foundry", 3600)
+	logPath := filepath.Join(logDir, "FactoryGame.log")
+	logContent := `[2026.10.10-18.00.01:100][120]LogNet: Login request: ?Name=MasterChief userId: Steam:1 (Steam:76561198000000001)
+[2026.10.10-18.00.02:200][125]LogNet: Join succeeded: MasterChief
+[2026.10.10-18.05.00:100][300]LogNet: Login request: ?Name=Cortana userId: Steam:2 (Steam:76561198000000002)
+[2026.10.10-18.05.01:200][305]LogNet: Join succeeded: Cortana
+[2026.10.10-18.30.00:500][900]LogNet: UNetConnection::Close: [UNetConnection] RemoteAddr: 100.64.36.12:54321, Driver: GameNetDriver, UniqueId: Steam:2, Channels: 15
+`
+	if err := os.WriteFile(logPath, []byte(logContent), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	settingsFile := filepath.Join(tmp, "saved", "portal-settings.json")
+	newCfg := func() PortalConfig {
+		return PortalConfig{
+			Port:               "8081",
+			ServerName:         "UNSC-Foundry",
+			ProfileName:        "UNSC-Foundry",
+			SavesDir:           savesDir,
+			BlueprintsDir:      filepath.Join(tmp, "saved", "blueprints"),
+			GamefilesDir:       filepath.Join(tmp, "gamefiles"),
+			LogFile:            logPath,
+			MaxPlayers:         8,
+			AdminPassword:      "adminpass",
+			OnlinePioneersMode: PioneersModePublic,
+			SettingsFile:       settingsFile,
+		}
+	}
+
+	srv := NewPortalServer(newCfg())
+	handler := srv.Routes()
+
+	// Unauthorized /admin/api/settings & /admin/api/status must return 401
+	for _, ep := range []string{"/admin/api/settings", "/admin/api/status"} {
+		recUnauth := httptest.NewRecorder()
+		handler.ServeHTTP(recUnauth, httptest.NewRequest(http.MethodGet, ep, nil))
+		if recUnauth.Code != http.StatusUnauthorized {
+			t.Fatalf("expected 401 on unauthenticated %s, got %d", ep, recUnauth.Code)
+		}
+	}
+
+	authReq := func(method, path, body string) *http.Request {
+		var r *http.Request
+		if body != "" {
+			r = httptest.NewRequest(method, path, strings.NewReader(body))
+			r.Header.Set("Content-Type", "application/json")
+		} else {
+			r = httptest.NewRequest(method, path, nil)
+		}
+		r.Header.Set("Authorization", "Bearer adminpass")
+		return r
+	}
+
+	// 1. PUBLIC MODE (initial default): public portal, /status.json, /admin, and /metrics all show player data
+	recDashPub := httptest.NewRecorder()
+	handler.ServeHTTP(recDashPub, httptest.NewRequest(http.MethodGet, "/", nil))
+	if !strings.Contains(recDashPub.Body.String(), "Online Pioneers:") ||
+		!strings.Contains(recDashPub.Body.String(), "MasterChief") ||
+		!strings.Contains(recDashPub.Body.String(), "Cortana") ||
+		!strings.Contains(recDashPub.Body.String(), "/ 8 Pioneers") {
+		t.Fatalf("expected public dashboard to display online/recent pioneers and count badge in public mode")
+	}
+
+	recStatusPub := httptest.NewRecorder()
+	handler.ServeHTTP(recStatusPub, httptest.NewRequest(http.MethodGet, "/status.json", nil))
+	if !strings.Contains(recStatusPub.Body.String(), "MasterChief") || !strings.Contains(recStatusPub.Body.String(), "online_pioneers") {
+		t.Fatalf("expected /status.json to expose online_pioneers in public mode: %s", recStatusPub.Body.String())
+	}
+
+	recMetricsPub := httptest.NewRecorder()
+	handler.ServeHTTP(recMetricsPub, httptest.NewRequest(http.MethodGet, "/metrics", nil))
+	if !strings.Contains(recMetricsPub.Body.String(), "satisfactory_players_online") || !strings.Contains(recMetricsPub.Body.String(), "satisfactory_player_limit 8") {
+		t.Fatalf("expected Prometheus player metrics in public mode: %s", recMetricsPub.Body.String())
+	}
+
+	// 2. Switch to PRIVATE via POST /admin/api/settings
+	recSetPriv := httptest.NewRecorder()
+	handler.ServeHTTP(recSetPriv, authReq(http.MethodPost, "/admin/api/settings", `{"online_pioneers_mode":"private"}`))
+	if recSetPriv.Code != http.StatusOK {
+		t.Fatalf("expected 200 switching to private, got %d: %s", recSetPriv.Code, recSetPriv.Body.String())
+	}
+
+	// Public dashboard must NOT contain ANY player data (no Online Pioneers, no Recently Seen, no X / Y Pioneers badge)
+	recDashPriv := httptest.NewRecorder()
+	handler.ServeHTTP(recDashPriv, httptest.NewRequest(http.MethodGet, "/", nil))
+	dashPrivBody := recDashPriv.Body.String()
+	for _, forbidden := range []string{"Online Pioneers:", "Recently Seen:", "MasterChief", "Cortana", "/ 8 Pioneers"} {
+		if strings.Contains(dashPrivBody, forbidden) {
+			t.Fatalf("expected public dashboard in private mode NOT to contain %q", forbidden)
+		}
+	}
+
+	// Public /status.json must omit all player fields
+	recStatusPriv := httptest.NewRecorder()
+	handler.ServeHTTP(recStatusPriv, httptest.NewRequest(http.MethodGet, "/status.json", nil))
+	statusPrivBody := recStatusPriv.Body.String()
+	for _, forbidden := range []string{"online_pioneers", "recent_pioneers", "num_connected_players", "player_limit", "MasterChief", "Cortana"} {
+		if strings.Contains(statusPrivBody, forbidden) {
+			t.Fatalf("expected public /status.json in private mode NOT to contain %q: %s", forbidden, statusPrivBody)
+		}
+	}
+
+	// Admin screen & /admin/api/status MUST show online & recent pioneers in private mode
+	recAdminPriv := httptest.NewRecorder()
+	handler.ServeHTTP(recAdminPriv, authReq(http.MethodGet, "/admin", ""))
+	adminPrivBody := recAdminPriv.Body.String()
+	if !strings.Contains(adminPrivBody, "MasterChief") || !strings.Contains(adminPrivBody, "Cortana") || !strings.Contains(adminPrivBody, "/ 8 Pioneers") {
+		t.Fatalf("expected /admin in private mode to display online/recent pioneers and count badge")
+	}
+
+	// Prometheus /metrics MUST still include player metrics in private mode
+	recMetricsPriv := httptest.NewRecorder()
+	handler.ServeHTTP(recMetricsPriv, httptest.NewRequest(http.MethodGet, "/metrics", nil))
+	if !strings.Contains(recMetricsPriv.Body.String(), "satisfactory_players_online") || !strings.Contains(recMetricsPriv.Body.String(), "satisfactory_player_limit 8") {
+		t.Fatalf("expected Prometheus player metrics to remain active in private mode: %s", recMetricsPriv.Body.String())
+	}
+
+	// 3. Switch to DISABLED via POST /admin/api/settings
+	recSetDis := httptest.NewRecorder()
+	handler.ServeHTTP(recSetDis, authReq(http.MethodPost, "/admin/api/settings", `{"online_pioneers_mode":"disabled"}`))
+	if recSetDis.Code != http.StatusOK {
+		t.Fatalf("expected 200 switching to disabled, got %d: %s", recSetDis.Code, recSetDis.Body.String())
+	}
+
+	// Public dashboard & /status.json still show zero player data
+	recDashDis := httptest.NewRecorder()
+	handler.ServeHTTP(recDashDis, httptest.NewRequest(http.MethodGet, "/", nil))
+	if strings.Contains(recDashDis.Body.String(), "MasterChief") || strings.Contains(recDashDis.Body.String(), "/ 8 Pioneers") {
+		t.Fatalf("expected public dashboard in disabled mode to hide all player data")
+	}
+
+	// Admin screen shows tracking disabled and NO player names
+	recAdminDis := httptest.NewRecorder()
+	handler.ServeHTTP(recAdminDis, authReq(http.MethodGet, "/admin", ""))
+	adminDisBody := recAdminDis.Body.String()
+	if strings.Contains(adminDisBody, "MasterChief") || strings.Contains(adminDisBody, "Cortana") {
+		t.Fatalf("expected /admin in disabled mode NOT to track or show pioneer names")
+	}
+	if !strings.Contains(adminDisBody, "Pioneer tracking is disabled") {
+		t.Fatalf("expected /admin in disabled mode to indicate tracking is disabled")
+	}
+
+	// Prometheus /metrics omits player metrics when disabled, while keeping server/save metrics
+	recMetricsDis := httptest.NewRecorder()
+	handler.ServeHTTP(recMetricsDis, httptest.NewRequest(http.MethodGet, "/metrics", nil))
+	metricsDisBody := recMetricsDis.Body.String()
+	if strings.Contains(metricsDisBody, "satisfactory_players_online") || strings.Contains(metricsDisBody, "satisfactory_player_limit") {
+		t.Fatalf("expected /metrics in disabled mode to omit player metrics, got: %s", metricsDisBody)
+	}
+	if !strings.Contains(metricsDisBody, "satisfactory_saves_total 1") {
+		t.Fatalf("expected non-player metrics to remain present in disabled mode")
+	}
+
+	// 4. Verify persistence across server restart (persisted setting overrides default config)
+	restartedSrv := NewPortalServer(newCfg())
+	if restartedSrv.onlinePioneersMode() != PioneersModeDisabled {
+		t.Fatalf("expected restarted server to load persisted 'disabled' mode, got %s", restartedSrv.onlinePioneersMode())
 	}
 }

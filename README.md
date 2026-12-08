@@ -320,7 +320,8 @@ spec:
 | `portal.image.repository` | `ghcr.io/binaryn3xus/satisfactory-portal` | Portal container image |
 | `portal.image.tag` | `""` | Defaults to `.Chart.AppVersion` |
 | `portal.port` | `8081` | HTTP portal listen port (defaults to `8081` to avoid collision with FRM on `8080`) |
-| `portal.readOnly` | `false` | Mount `/config` as read-only in portal container (set to `true` to block save writes) |
+| `portal.readOnly` | `false` | Mount `/config` as read-only in portal container (set to `true` to block save/settings writes) |
+| `portal.onlinePioneers` | `private` | Default Online Pioneers mode (`private` for Admin + Prometheus only, `public`, or `disabled` to stop tracking). Validated at Helm render time; can also be changed live in `/admin`. |
 | `portal.frmApiUrl` | `""` | Optional FicsitRemoteMonitoring URL |
 | `portal.adminPassword.value` | `""` | Optional plain admin password for `/admin` (when unset, `/admin` is in open-access mode) |
 | `portal.adminPassword.existingSecret` | `""` | Kubernetes Secret name containing portal admin password |
@@ -555,6 +556,8 @@ services:
 | `PORTAL_PORT` | `8081` | HTTP port the web portal listens on (alias: `PORT`). Default `8081` avoids collision with FRM on `8080`. |
 | `PORTAL_TITLE` | `SERVER_NAME` | Optional web portal header title override. |
 | `PORTAL_ADMIN_PASSWORD` | `""` | Optional password for `/admin` control center (alias: `ADMIN_PASSWORD`). When unset, `/admin` operates in open-access mode. |
+| `PORTAL_ONLINE_PIONEERS` | `private` | Default Online Pioneers mode: `private` (`/admin` + `/metrics` only; no player data on public portal), `public` (public portal + `/admin` + `/metrics`), or `disabled` (no player tracking or player metrics). Invalid values log a warning and fall back to `private`. Overridable live in `/admin`. |
+| `PORTAL_SETTINGS_FILE` | `/config/saved/portal-settings.json` | File path where live `/admin` portal setting overrides are persisted. |
 | `SERVER_NAME` | `MODS_PROFILE` | Default server display name in portal header. |
 | `SMM_PROFILE_NAME` | `MODS_PROFILE` | Profile name stamped inside exported `.smmprofile` download files (alias: `MODS_PROFILE`). |
 | `SERVER_API_URL` | `https://127.0.0.1:7777` | HTTPS URL of Satisfactory Dedicated Server's API. |
@@ -604,6 +607,8 @@ For convenience and compatibility with community setups, the following common en
 | `/admin/logout` | `POST` | Log out and clear session cookie. |
 | `/admin/api/upload-save` | `POST` | Upload and install a `.sav` file directly to the dedicated server. |
 | `/admin/api/load-game` | `POST` | Trigger dedicated server HTTPS API to load a save file. |
+| `/admin/api/settings` | `GET, POST` | View or update persisted portal settings (such as `online_pioneers_mode`). |
+| `/admin/api/status` | `GET` | Authenticated live server & pioneer telemetry snapshot for `/admin`. |
 | `/favicon.svg` | `GET` | FICSIT isometric chamfered chevron SVG icon. |
 | `/favicon.ico` | `GET` | Favicon endpoint (served with `image/svg+xml`). |
 | `/healthz` | `GET` | Portal liveness/readiness probe (`200 OK`). |
