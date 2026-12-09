@@ -146,9 +146,13 @@ spec:
             - name: PORTAL_TITLE
               value: {{ .Values.portal.title | quote }}
             {{- end }}
-            {{- $onlinePioneersMode := lower (trim (.Values.portal.onlinePioneers | default "private" | toString)) }}
+            {{- $rawOnlinePioneers := .Values.portal.onlinePioneers }}
+            {{- if and (not (kindIs "invalid" $rawOnlinePioneers)) (not (kindIs "string" $rawOnlinePioneers)) }}
+              {{- fail (printf "Invalid portal.onlinePioneers value %v (type %s): must be one of \"public\", \"private\", or \"disabled\"" $rawOnlinePioneers (kindOf $rawOnlinePioneers)) }}
+            {{- end }}
+            {{- $onlinePioneersMode := lower (trim ($rawOnlinePioneers | default "")) | default "private" }}
             {{- if not (has $onlinePioneersMode (list "public" "private" "disabled")) }}
-              {{- fail (printf "Invalid portal.onlinePioneers value %q: must be one of \"public\", \"private\", or \"disabled\"" .Values.portal.onlinePioneers) }}
+              {{- fail (printf "Invalid portal.onlinePioneers value %q: must be one of \"public\", \"private\", or \"disabled\"" $rawOnlinePioneers) }}
             {{- end }}
             - name: PORTAL_ONLINE_PIONEERS
               value: {{ $onlinePioneersMode | quote }}

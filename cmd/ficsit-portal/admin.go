@@ -350,13 +350,12 @@ func (s *PortalServer) collectAdminStatus(ctx context.Context) adminStatusRespon
 }
 
 func (s *PortalServer) handleAdminStatus(w http.ResponseWriter, r *http.Request, sendBody bool) {
-	setCORSHeaders(w)
 	if !s.isAdminAuthenticated(r) {
-		http.Error(w, `{"error":"Unauthorized"}`, http.StatusUnauthorized)
+		s.writeJSON(w, http.StatusUnauthorized, map[string]any{"error": "Unauthorized"}, r.Method != http.MethodHead)
 		return
 	}
 	if r.Method != http.MethodGet && r.Method != http.MethodHead {
-		http.Error(w, `{"error":"Method not allowed"}`, http.StatusMethodNotAllowed)
+		s.writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"error": "Method not allowed"}, r.Method != http.MethodHead)
 		return
 	}
 
@@ -367,9 +366,8 @@ func (s *PortalServer) handleAdminStatus(w http.ResponseWriter, r *http.Request,
 }
 
 func (s *PortalServer) handleAdminSettings(w http.ResponseWriter, r *http.Request) {
-	setCORSHeaders(w)
 	if !s.isAdminAuthenticated(r) {
-		http.Error(w, `{"error":"Unauthorized"}`, http.StatusUnauthorized)
+		s.writeJSON(w, http.StatusUnauthorized, map[string]any{"error": "Unauthorized"}, r.Method != http.MethodHead)
 		return
 	}
 
@@ -384,31 +382,41 @@ func (s *PortalServer) handleAdminSettings(w http.ResponseWriter, r *http.Reques
 	}
 
 	if r.Method != http.MethodPost {
-		http.Error(w, `{"error":"Method not allowed"}`, http.StatusMethodNotAllowed)
+		s.writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"error": "Method not allowed"}, true)
 		return
 	}
 
-	var requestedMode string
-	contentType := r.Header.Get("Content-Type")
-	if strings.Contains(contentType, "application/json") {
-		var reqBody struct {
-			OnlinePioneersMode string `json:"online_pioneers_mode"`
-		}
-		if err := json.NewDecoder(io.LimitReader(r.Body, 64*1024)).Decode(&reqBody); err != nil {
-			s.writeJSON(w, http.StatusBadRequest, map[string]any{"error": "Invalid JSON request body"}, true)
-			return
-		}
-		requestedMode = reqBody.OnlinePioneersMode
-	} else {
-		requestedMode = r.FormValue("online_pioneers_mode")
+	contentType := strings.ToLower(r.Header.Get("Content-Type"))
+	if !strings.Contains(contentType, "application/json") {
+		s.writeJSON(w, http.StatusUnsupportedMediaType, map[string]any{
+			"error": "Content-Type must be application/json",
+		}, true)
+		return
 	}
 
-	if _, err := s.setOnlinePioneersMode(requestedMode); err != nil {
+	var reqBody struct {
+		OnlinePioneersMode string `json:"online_pioneers_mode"`
+		Reset              bool   `json:"reset"`
+	}
+	if err := json.NewDecoder(io.LimitReader(r.Body, 64*1024)).Decode(&reqBody); err != nil {
+		s.writeJSON(w, http.StatusBadRequest, map[string]any{"error": "Invalid JSON request body"}, true)
+		return
+	}
+
+	trimmedMode := strings.TrimSpace(reqBody.OnlinePioneersMode)
+	var saveErr error
+	if reqBody.Reset || strings.EqualFold(trimmedMode, "reset") || strings.EqualFold(trimmedMode, "default") {
+		_, saveErr = s.resetOnlinePioneersMode()
+	} else {
+		_, saveErr = s.setOnlinePioneersMode(trimmedMode)
+	}
+
+	if saveErr != nil {
 		status := http.StatusInternalServerError
-		if strings.Contains(err.Error(), "invalid online_pioneers_mode") {
+		if strings.Contains(saveErr.Error(), "invalid online_pioneers_mode") {
 			status = http.StatusBadRequest
 		}
-		s.writeJSON(w, status, map[string]any{"error": err.Error()}, true)
+		s.writeJSON(w, status, map[string]any{"error": saveErr.Error()}, true)
 		return
 	}
 
@@ -465,6 +473,19 @@ func renderAdminPioneersContentHTML(mode string, snap players.Snapshot) (countBa
 	return countBadgeHTML, onlineRowHTML, recentRowHTML, modeHint
 }
 
+func renderAdminOverrideStatusHTML(activeMode, defaultMode string, persisted bool) string {
+	if persisted && activeMode != defaultMode {
+		return fmt.Sprintf(
+			`<span class="override-pill">⚡ UI override active (declarative default: <strong>%s</strong>) &bull; <button type="button" class="override-reset-btn" onclick="resetOnlinePioneersMode()">Reset to Default</button></span>`,
+			html.EscapeString(defaultMode),
+		)
+	}
+	return fmt.Sprintf(
+		`<span class="admin-muted" style="font-size:0.76rem;">Matches declarative default (<strong>%s</strong>)</span>`,
+		html.EscapeString(defaultMode),
+	)
+}
+
 func (s *PortalServer) handleAdmin(w http.ResponseWriter, r *http.Request, sendBody bool) {
 	if !s.isAdminAuthenticated(r) {
 		s.handleAdminLogin(w, r)
@@ -502,6 +523,7 @@ func (s *PortalServer) handleAdmin(w http.ResponseWriter, r *http.Request, sendB
 	defer cancel()
 	adminStatus := s.collectAdminStatus(ctx)
 	countBadgeHTML, onlineRowHTML, recentRowHTML, modeHint := renderAdminPioneersContentHTML(adminStatus.OnlinePioneersMode, adminStatus.Snapshot)
+	overrideStatusHTML := renderAdminOverrideStatusHTML(adminStatus.OnlinePioneersMode, adminStatus.DefaultOnlinePioneersMode, adminStatus.Persisted)
 
 	btnClass := func(target string) string {
 		if adminStatus.OnlinePioneersMode == target {
@@ -666,6 +688,28 @@ func (s *PortalServer) handleAdmin(w http.ResponseWriter, r *http.Request, sendB
 			border-color: rgba(250, 128, 41, 0.55);
 			color: var(--accent-primary);
 		}
+		.override-pill {
+			display: inline-flex;
+			align-items: center;
+			gap: 0.35rem;
+			font-size: 0.76rem;
+			color: #fbbf24;
+			background: rgba(245, 158, 11, 0.12);
+			border: 1px solid rgba(245, 158, 11, 0.35);
+			padding: 0.2rem 0.55rem;
+			border-radius: 6px;
+		}
+		.override-reset-btn {
+			background: none;
+			border: none;
+			color: var(--accent-blue);
+			font-size: 0.76rem;
+			font-weight: 600;
+			cursor: pointer;
+			padding: 0;
+			text-decoration: underline;
+		}
+		.override-reset-btn:hover { color: #7dd3fc; }
 		.save-picker-bar {
 			background: var(--bg-surface);
 			border: 1px solid var(--border);
@@ -735,6 +779,7 @@ func (s *PortalServer) handleAdmin(w http.ResponseWriter, r *http.Request, sendB
 						<button type="button" class="%s" data-pioneer-mode="disabled" onclick="setOnlinePioneersMode('disabled')" title="Disable player tracking completely (skips log/FRM player parsing and player metrics)">🚫 Disabled</button>
 					</div>
 				</div>
+				<div id="admin-override-status">%s</div>
 				<div id="admin-mode-feedback" style="font-size:0.78rem; min-height:1.05rem; color:#4ade80;"></div>
 			</div>
 		</div>
@@ -774,6 +819,8 @@ func (s *PortalServer) handleAdmin(w http.ResponseWriter, r *http.Request, sendB
 		function applyAdminPioneerStatus(data) {
 			if (!data) return;
 			const mode = data.online_pioneers_mode || 'private';
+			const defaultMode = data.default_online_pioneers_mode || 'private';
+			const persisted = Boolean(data.persisted);
 			const snap = data.snapshot || {};
 
 			document.querySelectorAll('[data-pioneer-mode]').forEach((btn) => {
@@ -783,6 +830,19 @@ func (s *PortalServer) handleAdmin(w http.ResponseWriter, r *http.Request, sendB
 					btn.classList.remove('active');
 				}
 			});
+
+			const overrideEl = document.getElementById('admin-override-status');
+			if (overrideEl) {
+				if (persisted && mode !== defaultMode) {
+					overrideEl.innerHTML = '<span class="override-pill">⚡ UI override active (declarative default: <strong>' +
+						escapeAdminHtml(defaultMode) +
+						'</strong>) &bull; <button type="button" class="override-reset-btn" onclick="resetOnlinePioneersMode()">Reset to Default</button></span>';
+				} else {
+					overrideEl.innerHTML = '<span class="admin-muted" style="font-size:0.76rem;">Matches declarative default (<strong>' +
+						escapeAdminHtml(defaultMode) +
+						'</strong>)</span>';
+				}
+			}
 
 			const countEl = document.getElementById('admin-pioneers-count');
 			const onlineEl = document.getElementById('admin-online-pioneers-list');
@@ -880,6 +940,39 @@ func (s *PortalServer) handleAdmin(w http.ResponseWriter, r *http.Request, sendB
 			}
 		}
 
+		async function resetOnlinePioneersMode() {
+			const feedbackEl = document.getElementById('admin-mode-feedback');
+			if (feedbackEl) {
+				feedbackEl.style.color = 'var(--text-muted)';
+				feedbackEl.textContent = 'Resetting...';
+			}
+			try {
+				const res = await fetch('/admin/api/settings', {
+					method: 'POST',
+					credentials: 'same-origin',
+					headers: { 'Content-Type': 'application/json' },
+					body: JSON.stringify({ reset: true })
+				});
+				const data = await res.json();
+				if (!res.ok) {
+					throw new Error(data.error || ('HTTP ' + res.status));
+				}
+				applyAdminPioneerStatus(data);
+				if (feedbackEl) {
+					feedbackEl.style.color = '#4ade80';
+					feedbackEl.textContent = '✓ Reset to declarative default (' + (data.online_pioneers_mode || 'private') + ')';
+					setTimeout(() => {
+						if (feedbackEl.textContent.startsWith('✓')) feedbackEl.textContent = '';
+					}, 3000);
+				}
+			} catch (err) {
+				if (feedbackEl) {
+					feedbackEl.style.color = '#f87171';
+					feedbackEl.textContent = '⚠️ ' + (err.message || 'Failed to reset setting');
+				}
+			}
+		}
+
 		function loadSelectedSave() {
 			const sel = document.getElementById('admin-save-select');
 			if (!sel || !sel.options.length) return;
@@ -943,6 +1036,7 @@ func (s *PortalServer) handleAdmin(w http.ResponseWriter, r *http.Request, sendB
 		btnClass(PioneersModePublic),
 		btnClass(PioneersModePrivate),
 		btnClass(PioneersModeDisabled),
+		overrideStatusHTML,
 		saveOptions.String(),
 	)
 }

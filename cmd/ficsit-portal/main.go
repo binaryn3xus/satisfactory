@@ -44,8 +44,9 @@ func parsePioneersMode(raw string) (string, bool) {
 }
 
 type persistedPortalSettings struct {
-	OnlinePioneersMode string `json:"online_pioneers_mode,omitempty"`
-	UpdatedAt          string `json:"updated_at,omitempty"`
+	OnlinePioneersMode  string `json:"online_pioneers_mode,omitempty"`
+	DeclarativeBaseline string `json:"declarative_baseline,omitempty"`
+	UpdatedAt           string `json:"updated_at,omitempty"`
 }
 
 type PortalConfig struct {
@@ -231,12 +232,41 @@ func (s *PortalServer) loadPersistedSettings() {
 		slog.Warn("failed to parse portal settings file", slog.String("path", s.cfg.SettingsFile), slog.Any("error", err))
 		return
 	}
-	if mode, ok := parsePioneersMode(disk.OnlinePioneersMode); ok {
-		s.settingsMu.Lock()
-		s.activePioneerMode = mode
-		s.hasPersistedMode = true
-		s.settingsMu.Unlock()
+	mode, ok := parsePioneersMode(disk.OnlinePioneersMode)
+	if !ok {
+		if strings.TrimSpace(disk.OnlinePioneersMode) != "" {
+			slog.Warn("ignoring invalid online_pioneers_mode in portal settings file",
+				slog.String("path", s.cfg.SettingsFile),
+				slog.String("value", disk.OnlinePioneersMode),
+			)
+		}
+		return
 	}
+
+	s.settingsMu.Lock()
+	defer s.settingsMu.Unlock()
+
+	if base, baseOK := parsePioneersMode(disk.DeclarativeBaseline); baseOK && base != s.defaultPioneerMode {
+		slog.Info("declarative PORTAL_ONLINE_PIONEERS changed since UI override; adopting new declarative mode",
+			slog.String("previous_baseline", base),
+			slog.String("new_declarative", s.defaultPioneerMode),
+			slog.String("cleared_override", mode),
+		)
+		_ = os.Remove(s.cfg.SettingsFile)
+		s.activePioneerMode = s.defaultPioneerMode
+		s.hasPersistedMode = false
+		return
+	}
+
+	if mode == s.defaultPioneerMode {
+		_ = os.Remove(s.cfg.SettingsFile)
+		s.activePioneerMode = s.defaultPioneerMode
+		s.hasPersistedMode = false
+		return
+	}
+
+	s.activePioneerMode = mode
+	s.hasPersistedMode = true
 }
 
 func (s *PortalServer) onlinePioneersMode() string {
@@ -251,16 +281,46 @@ func (s *PortalServer) onlinePioneersSettingsInfo() (active string, defaultMode 
 	return s.activePioneerMode, s.defaultPioneerMode, s.hasPersistedMode
 }
 
+func (s *PortalServer) resetOnlinePioneersMode() (string, error) {
+	s.settingsMu.Lock()
+	defer s.settingsMu.Unlock()
+
+	if s.cfg.SettingsFile != "" {
+		if err := os.Remove(s.cfg.SettingsFile); err != nil && !os.IsNotExist(err) {
+			return "", fmt.Errorf("failed to remove portal settings override (check if /config is mounted readOnly): %w", err)
+		}
+	}
+
+	s.activePioneerMode = s.defaultPioneerMode
+	s.hasPersistedMode = false
+	return s.activePioneerMode, nil
+}
+
 func (s *PortalServer) setOnlinePioneersMode(rawMode string) (string, error) {
 	mode, ok := parsePioneersMode(rawMode)
 	if !ok {
 		return "", fmt.Errorf("invalid online_pioneers_mode %q (must be public, private, or disabled)", rawMode)
 	}
 
+	s.settingsMu.Lock()
+	defer s.settingsMu.Unlock()
+
+	if mode == s.defaultPioneerMode {
+		if s.cfg.SettingsFile != "" {
+			if err := os.Remove(s.cfg.SettingsFile); err != nil && !os.IsNotExist(err) {
+				return "", fmt.Errorf("failed to clear portal settings override (check if /config is mounted readOnly): %w", err)
+			}
+		}
+		s.activePioneerMode = mode
+		s.hasPersistedMode = false
+		return mode, nil
+	}
+
 	if s.cfg.SettingsFile != "" {
 		payload := persistedPortalSettings{
-			OnlinePioneersMode: mode,
-			UpdatedAt:          time.Now().UTC().Format(time.RFC3339),
+			OnlinePioneersMode:  mode,
+			DeclarativeBaseline: s.defaultPioneerMode,
+			UpdatedAt:           time.Now().UTC().Format(time.RFC3339),
 		}
 		encoded, err := json.MarshalIndent(payload, "", "  ")
 		if err != nil {
@@ -270,22 +330,31 @@ func (s *PortalServer) setOnlinePioneersMode(rawMode string) (string, error) {
 		if err := os.MkdirAll(dir, 0o755); err != nil {
 			return "", fmt.Errorf("failed to prepare settings directory: %w", err)
 		}
-		tmpFile := s.cfg.SettingsFile + ".tmp"
-		if err := os.WriteFile(tmpFile, encoded, 0o644); err != nil {
+		tmpF, err := os.CreateTemp(dir, ".portal-settings-*.tmp")
+		if err != nil {
 			return "", fmt.Errorf("failed to write portal settings (check if /config is mounted readOnly): %w", err)
 		}
-		if err := os.Rename(tmpFile, s.cfg.SettingsFile); err != nil {
-			_ = os.Remove(tmpFile)
-			if werr := os.WriteFile(s.cfg.SettingsFile, encoded, 0o644); werr != nil {
-				return "", fmt.Errorf("failed to persist portal settings: %w", werr)
+		tmpPath := tmpF.Name()
+		_, werr := tmpF.Write(encoded)
+		cerr := tmpF.Close()
+		if werr != nil || cerr != nil {
+			_ = os.Remove(tmpPath)
+			if werr != nil {
+				return "", fmt.Errorf("failed to write portal settings: %w", werr)
+			}
+			return "", fmt.Errorf("failed to close temporary portal settings file: %w", cerr)
+		}
+		_ = os.Chmod(tmpPath, 0o644)
+		if err := os.Rename(tmpPath, s.cfg.SettingsFile); err != nil {
+			_ = os.Remove(tmpPath)
+			if ferr := os.WriteFile(s.cfg.SettingsFile, encoded, 0o644); ferr != nil {
+				return "", fmt.Errorf("failed to persist portal settings: %w", ferr)
 			}
 		}
 	}
 
-	s.settingsMu.Lock()
 	s.activePioneerMode = mode
 	s.hasPersistedMode = s.cfg.SettingsFile != ""
-	s.settingsMu.Unlock()
 
 	return mode, nil
 }
@@ -301,8 +370,15 @@ func setCORSHeaders(w http.ResponseWriter) {
 	w.Header().Set("Access-Control-Expose-Headers", "Content-Length, Content-Type, Content-Disposition")
 }
 
+func isAdminRoute(path string) bool {
+	return path == "/admin" || strings.HasPrefix(path, "/admin/")
+}
+
 func (s *PortalServer) handleRequest(w http.ResponseWriter, r *http.Request) {
-	setCORSHeaders(w)
+	path := r.URL.Path
+	if !isAdminRoute(path) {
+		setCORSHeaders(w)
+	}
 	if r.Method == http.MethodOptions {
 		w.Header().Set("Content-Length", "0")
 		w.WriteHeader(http.StatusNoContent)
@@ -314,7 +390,6 @@ func (s *PortalServer) handleRequest(w http.ResponseWriter, r *http.Request) {
 	}
 
 	sendBody := r.Method == http.MethodGet
-	path := r.URL.Path
 
 	switch path {
 	case "/admin":

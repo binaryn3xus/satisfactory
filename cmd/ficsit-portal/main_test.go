@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/binaryn3xus/satisfactory/internal/mods"
@@ -376,12 +377,15 @@ func TestOnlinePioneersModesAndPersistence(t *testing.T) {
 	srv := NewPortalServer(newCfg())
 	handler := srv.Routes()
 
-	// Unauthorized /admin/api/settings & /admin/api/status must return 401
+	// Unauthorized /admin/api/settings & /admin/api/status must return 401 without wildcard CORS
 	for _, ep := range []string{"/admin/api/settings", "/admin/api/status"} {
 		recUnauth := httptest.NewRecorder()
 		handler.ServeHTTP(recUnauth, httptest.NewRequest(http.MethodGet, ep, nil))
 		if recUnauth.Code != http.StatusUnauthorized {
 			t.Fatalf("expected 401 on unauthenticated %s, got %d", ep, recUnauth.Code)
+		}
+		if gotCORS := recUnauth.Header().Get("Access-Control-Allow-Origin"); gotCORS != "" {
+			t.Fatalf("expected no Access-Control-Allow-Origin header on %s, got %q", ep, gotCORS)
 		}
 	}
 
@@ -395,6 +399,16 @@ func TestOnlinePioneersModesAndPersistence(t *testing.T) {
 		}
 		r.Header.Set("Authorization", "Bearer adminpass")
 		return r
+	}
+
+	// Cross-origin simple form POST (application/x-www-form-urlencoded) must be rejected with 415
+	recFormPost := httptest.NewRecorder()
+	reqFormPost := httptest.NewRequest(http.MethodPost, "/admin/api/settings", strings.NewReader("online_pioneers_mode=disabled"))
+	reqFormPost.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	reqFormPost.Header.Set("Authorization", "Bearer adminpass")
+	handler.ServeHTTP(recFormPost, reqFormPost)
+	if recFormPost.Code != http.StatusUnsupportedMediaType {
+		t.Fatalf("expected 415 on form-encoded POST /admin/api/settings, got %d", recFormPost.Code)
 	}
 
 	// 1. PUBLIC MODE (initial default): public portal, /status.json, /admin, and /metrics all show player data
@@ -501,5 +515,153 @@ func TestOnlinePioneersModesAndPersistence(t *testing.T) {
 	restartedSrv := NewPortalServer(newCfg())
 	if restartedSrv.onlinePioneersMode() != PioneersModeDisabled {
 		t.Fatalf("expected restarted server to load persisted 'disabled' mode, got %s", restartedSrv.onlinePioneersMode())
+	}
+}
+
+func TestConcurrentOnlinePioneersSettingsWrites(t *testing.T) {
+	tmp := t.TempDir()
+	savesDir := filepath.Join(tmp, "saved", "server")
+	if err := os.MkdirAll(savesDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	settingsFile := filepath.Join(tmp, "saved", "portal-settings.json")
+
+	srv := NewPortalServer(PortalConfig{
+		Port:               "8081",
+		SavesDir:           savesDir,
+		SettingsFile:       settingsFile,
+		OnlinePioneersMode: PioneersModePrivate,
+		AdminPassword:      "secret",
+	})
+	handler := srv.Routes()
+
+	modes := []string{PioneersModePublic, PioneersModePrivate, PioneersModeDisabled}
+	var wg sync.WaitGroup
+	for i := 0; i < 24; i++ {
+		mode := modes[i%len(modes)]
+		wg.Add(2)
+		go func(m string) {
+			defer wg.Done()
+			req := httptest.NewRequest(http.MethodPost, "/admin/api/settings", strings.NewReader(`{"online_pioneers_mode":"`+m+`"}`))
+			req.Header.Set("Content-Type", "application/json")
+			req.Header.Set("Authorization", "Bearer secret")
+			rec := httptest.NewRecorder()
+			handler.ServeHTTP(rec, req)
+			if rec.Code != http.StatusOK {
+				t.Errorf("unexpected status %d: %s", rec.Code, rec.Body.String())
+			}
+		}(mode)
+		go func() {
+			defer wg.Done()
+			rec := httptest.NewRecorder()
+			handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/status.json", nil))
+			if rec.Code != http.StatusOK {
+				t.Errorf("unexpected /status.json status %d", rec.Code)
+			}
+		}()
+	}
+	wg.Wait()
+
+	// Ensure final in-memory state matches final persisted disk state
+	reloaded := NewPortalServer(PortalConfig{
+		Port:               "8081",
+		SavesDir:           savesDir,
+		SettingsFile:       settingsFile,
+		OnlinePioneersMode: PioneersModePrivate,
+	})
+	if srv.onlinePioneersMode() != reloaded.onlinePioneersMode() {
+		t.Fatalf("memory/disk mismatch after concurrent writes: memory=%s disk=%s", srv.onlinePioneersMode(), reloaded.onlinePioneersMode())
+	}
+}
+
+func TestDeclarativeBaselineDriftAndReset(t *testing.T) {
+	tmp := t.TempDir()
+	savesDir := filepath.Join(tmp, "saved", "server")
+	if err := os.MkdirAll(savesDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	settingsFile := filepath.Join(tmp, "saved", "portal-settings.json")
+
+	// 1. Boot with declarative default = "private", then override in /admin to "public"
+	srv1 := NewPortalServer(PortalConfig{
+		Port:               "8081",
+		SavesDir:           savesDir,
+		SettingsFile:       settingsFile,
+		OnlinePioneersMode: PioneersModePrivate,
+		AdminPassword:      "secret",
+	})
+	h1 := srv1.Routes()
+
+	postSettings := func(h http.Handler, payload string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodPost, "/admin/api/settings", strings.NewReader(payload))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Authorization", "Bearer secret")
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		return rec
+	}
+
+	recOverride := postSettings(h1, `{"online_pioneers_mode":"public"}`)
+	if recOverride.Code != http.StatusOK {
+		t.Fatalf("expected 200 setting override, got %d: %s", recOverride.Code, recOverride.Body.String())
+	}
+
+	// Verify /admin renders the "UI override active" & "Reset to Default" banner
+	reqAdmin := httptest.NewRequest(http.MethodGet, "/admin", nil)
+	reqAdmin.Header.Set("Authorization", "Bearer secret")
+	recAdmin := httptest.NewRecorder()
+	h1.ServeHTTP(recAdmin, reqAdmin)
+	if !strings.Contains(recAdmin.Body.String(), "UI override active") || !strings.Contains(recAdmin.Body.String(), "Reset to Default") {
+		t.Fatalf("expected /admin to display UI override active banner and Reset to Default button")
+	}
+
+	// 2. Normal pod restart (declarative default STILL "private") -> keeps UI override ("public")
+	srvSameBaseline := NewPortalServer(PortalConfig{
+		Port:               "8081",
+		SavesDir:           savesDir,
+		SettingsFile:       settingsFile,
+		OnlinePioneersMode: PioneersModePrivate,
+		AdminPassword:      "secret",
+	})
+	if got := srvSameBaseline.onlinePioneersMode(); got != PioneersModePublic {
+		t.Fatalf("expected override 'public' to survive restart when declarative default is unchanged, got %s", got)
+	}
+
+	// 3. GitOps update: declarative default changes from "private" -> "disabled"
+	//    Stale UI override must be cleared and new declarative value ("disabled") adopted!
+	srvNewGitOps := NewPortalServer(PortalConfig{
+		Port:               "8081",
+		SavesDir:           savesDir,
+		SettingsFile:       settingsFile,
+		OnlinePioneersMode: PioneersModeDisabled,
+		AdminPassword:      "secret",
+	})
+	active, def, persisted := srvNewGitOps.onlinePioneersSettingsInfo()
+	if active != PioneersModeDisabled || def != PioneersModeDisabled || persisted {
+		t.Fatalf("expected GitOps change to supersede stale UI override: active=%s default=%s persisted=%v", active, def, persisted)
+	}
+	if _, err := os.Stat(settingsFile); !os.IsNotExist(err) {
+		t.Fatalf("expected stale portal-settings.json to be removed after declarative change")
+	}
+
+	// 4. Set an override on srvNewGitOps ("public"), then test explicit Reset {"reset": true}
+	h3 := srvNewGitOps.Routes()
+	if rec := postSettings(h3, `{"online_pioneers_mode":"public"}`); rec.Code != http.StatusOK {
+		t.Fatalf("expected 200 setting override, got %d", rec.Code)
+	}
+	if srvNewGitOps.onlinePioneersMode() != PioneersModePublic {
+		t.Fatalf("expected active mode 'public'")
+	}
+
+	recReset := postSettings(h3, `{"reset":true}`)
+	if recReset.Code != http.StatusOK {
+		t.Fatalf("expected 200 on reset, got %d: %s", recReset.Code, recReset.Body.String())
+	}
+	active, def, persisted = srvNewGitOps.onlinePioneersSettingsInfo()
+	if active != PioneersModeDisabled || def != PioneersModeDisabled || persisted {
+		t.Fatalf("expected reset to restore declarative default 'disabled' with persisted=false: active=%s default=%s persisted=%v", active, def, persisted)
+	}
+	if _, err := os.Stat(settingsFile); !os.IsNotExist(err) {
+		t.Fatalf("expected portal-settings.json to be deleted after reset")
 	}
 }

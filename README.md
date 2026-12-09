@@ -557,7 +557,7 @@ services:
 | `PORTAL_TITLE` | `SERVER_NAME` | Optional web portal header title override. |
 | `PORTAL_ADMIN_PASSWORD` | `""` | Optional password for `/admin` control center (alias: `ADMIN_PASSWORD`). When unset, `/admin` operates in open-access mode. |
 | `PORTAL_ONLINE_PIONEERS` | `private` | Default Online Pioneers mode: `private` (`/admin` + `/metrics` only; no player data on public portal), `public` (public portal + `/admin` + `/metrics`), or `disabled` (no player tracking or player metrics). Invalid values log a warning and fall back to `private`. Overridable live in `/admin`. |
-| `PORTAL_SETTINGS_FILE` | `/config/saved/portal-settings.json` | File path where live `/admin` portal setting overrides are persisted. |
+| `PORTAL_SETTINGS_FILE` | `/config/saved/portal-settings.json` | File path where live `/admin` portal setting overrides are persisted. Overrides survive normal pod restarts, automatically clear when `PORTAL_ONLINE_PIONEERS` changes in GitOps/Helm, and can be reset to the declarative default in `/admin`. |
 | `SERVER_NAME` | `MODS_PROFILE` | Default server display name in portal header. |
 | `SMM_PROFILE_NAME` | `MODS_PROFILE` | Profile name stamped inside exported `.smmprofile` download files (alias: `MODS_PROFILE`). |
 | `SERVER_API_URL` | `https://127.0.0.1:7777` | HTTPS URL of Satisfactory Dedicated Server's API. |
