@@ -56,3 +56,40 @@ func TestCollectSnapshotWithFRMEnrichment(t *testing.T) {
 		t.Fatalf("unexpected FRM power telemetry: %+v", snap.Power)
 	}
 }
+
+func TestCollectSnapshotTrackingDisabledSkipsLogAndFRMPlayers(t *testing.T) {
+	tmp := t.TempDir()
+	logPath := filepath.Join(tmp, "FactoryGame.log")
+	logContent := `[2026.10.10-18.00.02:200][125]LogNet: Join succeeded: BinaryNexus` + "\n"
+	if err := os.WriteFile(logPath, []byte(logContent), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	getPlayerCalled := false
+	frmSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/getPlayer":
+			getPlayerCalled = true
+			_, _ = w.Write([]byte(`[{"PlayerName":"BinaryNexus","Online":true,"Ping":18,"PlayerHP":100}]`))
+		case "/getPower":
+			_, _ = w.Write([]byte(`[{"PowerProduction":5000.0,"PowerConsumed":3200.0,"PowerMaxConsumed":6000.0}]`))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer frmSrv.Close()
+
+	snap := CollectSnapshotWithOptions(context.Background(), nil, logPath, frmSrv.URL, 8, false)
+	if getPlayerCalled {
+		t.Fatalf("expected FRM /getPlayer NOT to be queried when trackPlayers=false")
+	}
+	if len(snap.OnlinePioneers) != 0 || len(snap.RecentPioneers) != 0 {
+		t.Fatalf("expected no online or recent pioneers when disabled, got online=%+v recent=%+v", snap.OnlinePioneers, snap.RecentPioneers)
+	}
+	if snap.NumConnectedPlayers != 0 || snap.PlayerLimit != 0 {
+		t.Fatalf("expected zero player counts when disabled, got %d / %d", snap.NumConnectedPlayers, snap.PlayerLimit)
+	}
+	if !snap.FRMConnected || snap.Power == nil || snap.Power.TotalProductionMW != 5000.0 {
+		t.Fatalf("expected FRM power telemetry to still work when player tracking is disabled, got %+v", snap.Power)
+	}
+}
