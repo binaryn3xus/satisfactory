@@ -169,6 +169,14 @@ func TestPortalEndpoints(t *testing.T) {
 	if !strings.Contains(arec.Body.String(), "Admin Control Center") || !strings.Contains(arec.Body.String(), "BinaryNexus") {
 		t.Fatalf("expected Admin Control Center and online pioneer BinaryNexus in /admin body")
 	}
+
+	// 10. HEAD /admin returns 200 with Content-Length and empty body
+	headAdminRec := httptest.NewRecorder()
+	handler.ServeHTTP(headAdminRec, httptest.NewRequest(http.MethodHead, "/admin", nil))
+	if headAdminRec.Code != http.StatusOK || headAdminRec.Body.Len() != 0 || headAdminRec.Header().Get("Content-Length") == "" {
+		t.Fatalf("expected HEAD /admin 200 with Content-Length and empty body, got code=%d bodyLen=%d cl=%q",
+			headAdminRec.Code, headAdminRec.Body.Len(), headAdminRec.Header().Get("Content-Length"))
+	}
 }
 
 func TestAdminAuthAndUpload(t *testing.T) {
@@ -184,11 +192,31 @@ func TestAdminAuthAndUpload(t *testing.T) {
 	server := NewPortalServer(cfg)
 	handler := server.Routes()
 
-	// 1. Unauthorized access to /admin redirects or shows login
+	// 1. Unauthorized access to /admin redirects or shows login (and HEAD /admin writes no body)
 	rec1 := httptest.NewRecorder()
 	handler.ServeHTTP(rec1, httptest.NewRequest(http.MethodGet, "/admin", nil))
 	if rec1.Code != http.StatusOK || !strings.Contains(rec1.Body.String(), "Admin Password") {
 		t.Fatalf("expected login screen on unauthenticated /admin, got %d", rec1.Code)
+	}
+	recHeadLogin := httptest.NewRecorder()
+	handler.ServeHTTP(recHeadLogin, httptest.NewRequest(http.MethodHead, "/admin", nil))
+	if recHeadLogin.Code != http.StatusOK || recHeadLogin.Body.Len() != 0 {
+		t.Fatalf("expected HEAD /admin (login view) to write empty body, got code=%d len=%d", recHeadLogin.Code, recHeadLogin.Body.Len())
+	}
+
+	// 1b. Unauthorized /admin/api/upload-save and /admin/api/load-game return JSON 401 with no wildcard CORS
+	for _, ep := range []string{"/admin/api/upload-save", "/admin/api/load-game"} {
+		recUnauth := httptest.NewRecorder()
+		handler.ServeHTTP(recUnauth, httptest.NewRequest(http.MethodPost, ep, nil))
+		if recUnauth.Code != http.StatusUnauthorized {
+			t.Fatalf("expected 401 on %s, got %d", ep, recUnauth.Code)
+		}
+		if gotCORS := recUnauth.Header().Get("Access-Control-Allow-Origin"); gotCORS != "" {
+			t.Fatalf("expected no Access-Control-Allow-Origin on %s, got %q", ep, gotCORS)
+		}
+		if !strings.HasPrefix(recUnauth.Header().Get("Content-Type"), "application/json") {
+			t.Fatalf("expected application/json Content-Type on %s 401, got %q", ep, recUnauth.Header().Get("Content-Type"))
+		}
 	}
 
 	// 2. Failed login

@@ -499,7 +499,8 @@ services:
       SERVER_API_URL: "https://satisfactory-server:7777"
       MODS_PROFILE: "default"
     volumes:
-      - ./data:/config:ro
+      # Append :ro to enforce read-only mode (disables /admin save uploads & live settings writes)
+      - ./data:/config
 ```
 
 ---
@@ -601,22 +602,23 @@ For convenience and compatibility with community setups, the following common en
 
 | Route | Method | Description |
 | :--- | :--- | :--- |
-| `/` | `GET` | Web dashboard (online players, tech tier, playtime, save files, blueprints). |
-| `/admin` | `GET` | Admin Control Center (save manager, MAM research, death crate loot radar). |
+| `/` | `GET` | Web dashboard (server status, tech tier, playtime, save files, mods, blueprints). |
+| `/status.json` | `GET` | Live server status JSON (redacts player fields unless `PORTAL_ONLINE_PIONEERS=public`). |
+| `/admin` | `GET, HEAD` | Admin Control Center (live pioneer telemetry, save manager, MAM research, death crate loot radar). |
 | `/admin/login` | `GET, POST` | Admin authentication login portal. |
-| `/admin/logout` | `POST` | Log out and clear session cookie. |
+| `/admin/logout` | `GET, POST` | Log out and clear session cookie. |
 | `/admin/api/upload-save` | `POST` | Upload and install a `.sav` file directly to the dedicated server. |
 | `/admin/api/load-game` | `POST` | Trigger dedicated server HTTPS API to load a save file. |
-| `/admin/api/settings` | `GET, POST` | View or update persisted portal settings (such as `online_pioneers_mode`). |
+| `/admin/api/settings` | `GET, POST` | View or update persisted portal settings (such as `online_pioneers_mode` and `reset`). |
 | `/admin/api/status` | `GET` | Authenticated live server & pioneer telemetry snapshot for `/admin`. |
 | `/favicon.svg` | `GET` | FICSIT isometric chamfered chevron SVG icon. |
 | `/favicon.ico` | `GET` | Favicon endpoint (served with `image/svg+xml`). |
 | `/healthz` | `GET` | Portal liveness/readiness probe (`200 OK`). |
 | `/metrics` | `GET` | Standard Prometheus metric scraper endpoint. |
-| `/download?save=<name>` | `GET` | Direct download of a `.sav` game save file. |
-| `/profile` | `GET` | Download `.smmprofile` for 1-click import into Desktop Satisfactory Mod Manager. |
-| `/blueprints/download?name=<name>` | `GET` | Download individual blueprint zip (`.sbp` + `.sbpcfg`). |
-| `/blueprints/download-all` | `GET` | Stream zip bundle of all blueprints on the server. |
+| `/latest.sav`, `/<save>.sav` | `GET` | Direct download of the latest or a specific `.sav` world save file. |
+| `/<profile>.smmprofile`, `/mods.json` | `GET` | Download `.smmprofile` for 1-click import into Desktop Satisfactory Mod Manager, or inspect active mods as JSON. |
+| `/blueprints/<session>/<name>.zip` | `GET` | Download individual blueprint zip (`.sbp` + `.sbpcfg`). |
+| `/blueprints.zip`, `/blueprints.json` | `GET` | Stream zip bundle of all server blueprints, or list available blueprints as JSON. |
 
 ### Exported Prometheus Metrics
 
@@ -624,16 +626,23 @@ The portal sidecar exports Prometheus metrics ready for scraping by Prometheus, 
 
 ```promql
 # Server Performance & Health
-satisfactory_server_tps              # Server tick rate (target: 30)
-satisfactory_tech_tier                # Current factory milestone tier (0-9)
-satisfactory_players_connected        # Active pioneers currently online
-satisfactory_players_max              # Server player capacity
-satisfactory_playtime_seconds         # Total playtime in current save session
+satisfactory_server_up                    # Whether the Satisfactory server HTTPS API is reachable (0 or 1)
+satisfactory_build_changelist             # Installed Satisfactory server build changelist
+satisfactory_tick_rate                    # Average server simulation tick rate / TPS (target: 30)
+satisfactory_tech_tier                    # Highest unlocked HUB tech tier
+satisfactory_players_online               # Active pioneers currently online (exported in private & public modes)
+satisfactory_player_limit                 # Maximum player capacity (exported in private & public modes)
 
-# Content & Mod Counts
-satisfactory_save_size_bytes          # Uncompressed size of the latest save file
-satisfactory_blueprint_count          # Total number of uploaded blueprint designs
-satisfactory_mod_count                # Number of active mods loaded on the server
+# Content, Saves & Mod Counts
+satisfactory_saves_total                  # Number of world save files available
+satisfactory_latest_save_size_bytes       # Size of the most recent world save file in bytes
+satisfactory_latest_save_playtime_seconds # Total play duration recorded in the most recent world save
+satisfactory_blueprints_total             # Total number of server blueprints available
+satisfactory_mods_installed_total         # Total number of installed server mods (including SML)
+
+# Optional Power Grid Telemetry (when FRM_API_URL is configured)
+satisfactory_power_production_mw          # Total power production in MW (via FRM)
+satisfactory_power_consumption_mw         # Total power consumption in MW (via FRM)
 ```
 
 ---

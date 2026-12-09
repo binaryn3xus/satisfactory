@@ -59,4 +59,5 @@ services:
       MODS_DIR: "/config/gamefiles/FactoryGame/Mods"
       GAMEFILES_DIR: "/config/gamefiles"
     volumes:
-      - ./data:/config:ro
+      # Append :ro to enforce read-only mode (disables /admin save uploads & live settings writes)
+      - ./data:/config

@@ -64,7 +64,7 @@ func (s *PortalServer) handleAdminLogin(w http.ResponseWriter, r *http.Request) 
 			return
 		}
 
-		s.renderAdminLoginPage(w, "Invalid administrator password. Access denied.")
+		s.renderAdminLoginPage(w, "Invalid administrator password. Access denied.", true)
 		return
 	}
 
@@ -73,7 +73,7 @@ func (s *PortalServer) handleAdminLogin(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 
-	s.renderAdminLoginPage(w, "")
+	s.renderAdminLoginPage(w, "", r.Method != http.MethodHead)
 }
 
 func (s *PortalServer) handleAdminLogout(w http.ResponseWriter, r *http.Request) {
@@ -87,14 +87,13 @@ func (s *PortalServer) handleAdminLogout(w http.ResponseWriter, r *http.Request)
 	http.Redirect(w, r, "/", http.StatusSeeOther)
 }
 
-func (s *PortalServer) renderAdminLoginPage(w http.ResponseWriter, errorMsg string) {
-	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+func (s *PortalServer) renderAdminLoginPage(w http.ResponseWriter, errorMsg string, sendBody bool) {
 	errBanner := ""
 	if errorMsg != "" {
 		errBanner = fmt.Sprintf(`<div class="login-error">⚠️ %s</div>`, html.EscapeString(errorMsg))
 	}
 
-	fmt.Fprintf(w, `<!DOCTYPE html>
+	pageHTML := fmt.Sprintf(`<!DOCTYPE html>
 <html lang="en">
 <head>
 	<meta charset="UTF-8">
@@ -196,35 +195,35 @@ func (s *PortalServer) renderAdminLoginPage(w http.ResponseWriter, errorMsg stri
 	</div>
 </body>
 </html>`, html.EscapeString(s.cfg.ServerName), errBanner)
+	s.writeBytes(w, http.StatusOK, "text/html; charset=utf-8", []byte(pageHTML), sendBody)
 }
 
 func (s *PortalServer) handleAdminUploadSave(w http.ResponseWriter, r *http.Request) {
-	setCORSHeaders(w)
 	if !s.isAdminAuthenticated(r) {
-		http.Error(w, `{"error":"Unauthorized"}`, http.StatusUnauthorized)
+		s.writeJSON(w, http.StatusUnauthorized, map[string]any{"error": "Unauthorized"}, r.Method != http.MethodHead)
 		return
 	}
 
 	if r.Method != http.MethodPost {
-		http.Error(w, `{"error":"Method not allowed"}`, http.StatusMethodNotAllowed)
+		s.writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"error": "Method not allowed"}, r.Method != http.MethodHead)
 		return
 	}
 
 	filename := r.URL.Query().Get("filename")
 	if filename == "" {
-		http.Error(w, `{"error":"Missing filename parameter"}`, http.StatusBadRequest)
+		s.writeJSON(w, http.StatusBadRequest, map[string]any{"error": "Missing filename parameter"}, true)
 		return
 	}
 
 	filename = filepath.Base(filename)
 	if !strings.HasSuffix(strings.ToLower(filename), ".sav") {
-		http.Error(w, `{"error":"Invalid filename. Must end in .sav"}`, http.StatusBadRequest)
+		s.writeJSON(w, http.StatusBadRequest, map[string]any{"error": "Invalid filename. Must end in .sav"}, true)
 		return
 	}
 
 	body, err := io.ReadAll(io.LimitReader(r.Body, 500*1024*1024))
 	if err != nil || len(body) < 100 {
-		http.Error(w, `{"error":"Failed to read save body"}`, http.StatusBadRequest)
+		s.writeJSON(w, http.StatusBadRequest, map[string]any{"error": "Failed to read save body"}, true)
 		return
 	}
 
@@ -247,63 +246,56 @@ func (s *PortalServer) handleAdminUploadSave(w http.ResponseWriter, r *http.Requ
 
 	// Write updated file
 	if err := os.WriteFile(targetPath, body, 0644); err != nil {
-		w.WriteHeader(http.StatusInternalServerError)
-		_ = json.NewEncoder(w).Encode(map[string]any{
+		s.writeJSON(w, http.StatusInternalServerError, map[string]any{
 			"error": fmt.Sprintf("Failed to write save file: %v", err),
-		})
+		}, true)
 		return
 	}
 
-	w.Header().Set("Content-Type", "application/json")
-	_ = json.NewEncoder(w).Encode(map[string]any{
+	s.writeJSON(w, http.StatusOK, map[string]any{
 		"success":  true,
 		"filename": filename,
 		"message":  fmt.Sprintf("Successfully applied %s to server!", filename),
 		"backup":   backupCreated,
 		"size":     len(body),
-	})
+	}, true)
 }
 
 func (s *PortalServer) handleAdminLoadGame(w http.ResponseWriter, r *http.Request) {
-	setCORSHeaders(w)
 	if !s.isAdminAuthenticated(r) {
-		http.Error(w, `{"error":"Unauthorized"}`, http.StatusUnauthorized)
+		s.writeJSON(w, http.StatusUnauthorized, map[string]any{"error": "Unauthorized"}, r.Method != http.MethodHead)
 		return
 	}
 
 	if r.Method != http.MethodPost {
-		http.Error(w, `{"error":"Method not allowed"}`, http.StatusMethodNotAllowed)
+		s.writeJSON(w, http.StatusMethodNotAllowed, map[string]any{"error": "Method not allowed"}, r.Method != http.MethodHead)
 		return
 	}
 
 	if s.apiClient == nil || s.cfg.ServerAPIToken == "" {
-		w.Header().Set("Content-Type", "application/json")
-		w.WriteHeader(http.StatusBadRequest)
-		_ = json.NewEncoder(w).Encode(map[string]any{
+		s.writeJSON(w, http.StatusBadRequest, map[string]any{
 			"error": "Dedicated Server API token (SERVER_API_TOKEN) is not configured on the portal. To load this save, use the in-game Server Manager (Esc -> Server Manager -> Manage Saves -> Load Save).",
-		})
+		}, true)
 		return
 	}
 
 	filename := r.URL.Query().Get("filename")
 	if filename == "" {
-		http.Error(w, `{"error":"Missing filename parameter"}`, http.StatusBadRequest)
+		s.writeJSON(w, http.StatusBadRequest, map[string]any{"error": "Missing filename parameter"}, true)
 		return
 	}
 
 	filename = filepath.Base(filename)
 	if !strings.HasSuffix(strings.ToLower(filename), ".sav") {
-		http.Error(w, `{"error":"Invalid filename. Must end in .sav"}`, http.StatusBadRequest)
+		s.writeJSON(w, http.StatusBadRequest, map[string]any{"error": "Invalid filename. Must end in .sav"}, true)
 		return
 	}
 
 	targetPath := filepath.Join(s.cfg.SavesDir, filename)
 	if _, err := os.Stat(targetPath); os.IsNotExist(err) {
-		w.Header().Set("Content-Type", "application/json")
-		w.WriteHeader(http.StatusNotFound)
-		_ = json.NewEncoder(w).Encode(map[string]any{
+		s.writeJSON(w, http.StatusNotFound, map[string]any{
 			"error": fmt.Sprintf("Save file %s not found in server saves directory", filename),
-		})
+		}, true)
 		return
 	}
 
@@ -313,20 +305,17 @@ func (s *PortalServer) handleAdminLoadGame(w http.ResponseWriter, r *http.Reques
 	// Request dedicated server to load the save file
 	saveName := strings.TrimSuffix(filename, filepath.Ext(filename))
 	if err := s.apiClient.LoadGame(r.Context(), saveName, false); err != nil {
-		w.Header().Set("Content-Type", "application/json")
-		w.WriteHeader(http.StatusInternalServerError)
-		_ = json.NewEncoder(w).Encode(map[string]any{
+		s.writeJSON(w, http.StatusInternalServerError, map[string]any{
 			"error": fmt.Sprintf("Dedicated server rejected LoadGame request: %v", err),
-		})
+		}, true)
 		return
 	}
 
-	w.Header().Set("Content-Type", "application/json")
-	_ = json.NewEncoder(w).Encode(map[string]any{
+	s.writeJSON(w, http.StatusOK, map[string]any{
 		"success":  true,
 		"filename": filename,
 		"message":  fmt.Sprintf("Dedicated server is now loading %s into memory!", filename),
-	})
+	}, true)
 }
 
 type adminStatusResponse struct {
@@ -536,8 +525,7 @@ func (s *PortalServer) handleAdmin(w http.ResponseWriter, r *http.Request, sendB
 		recentDisplayStyle = "display:flex;"
 	}
 
-	w.Header().Set("Content-Type", "text/html; charset=utf-8")
-	fmt.Fprintf(w, `<!DOCTYPE html>
+	pageHTML := fmt.Sprintf(`<!DOCTYPE html>
 <html lang="en">
 <head>
 	<meta charset="UTF-8">
@@ -1039,4 +1027,5 @@ func (s *PortalServer) handleAdmin(w http.ResponseWriter, r *http.Request, sendB
 		overrideStatusHTML,
 		saveOptions.String(),
 	)
+	s.writeBytes(w, http.StatusOK, "text/html; charset=utf-8", []byte(pageHTML), sendBody)
 }
