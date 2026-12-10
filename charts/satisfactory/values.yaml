@@ -124,7 +124,7 @@ portal:
 
   title: "" # Defaults to server.config.serverName
   port: 8081
-  # Mount /config as readOnly in portal container (set to true to block save writes)
+  # Mount /config as readOnly in portal container (set to true to block save/settings writes)
   readOnly: false
   # Default Online Pioneers tracking & visibility mode (can also be changed live in /admin):
   #   "private"  - (Default) Hide all player data from the public portal & /status.json; show only in /admin (+ Prometheus metrics)
