@@ -79,11 +79,11 @@ The chart is packaged and published as an OCI artifact to GitHub Container Regis
 
 ```bash
 # 1. Inspect chart metadata
-helm show chart oci://ghcr.io/binaryn3xus/charts/satisfactory --version 0.2.1
+helm show chart oci://ghcr.io/binaryn3xus/charts/satisfactory --version 0.4.0
 
 # 2. Deploy using a custom values.yaml
 helm upgrade --install satisfactory oci://ghcr.io/binaryn3xus/charts/satisfactory \
-  --version 0.2.1 \
+  --version 0.4.0 \
   --namespace satisfactory --create-namespace \
   -f values.yaml
 ```
@@ -212,7 +212,7 @@ spec:
     mediaType: application/vnd.cncf.helm.chart.content.v1.tar+gzip
     operation: copy
   ref:
-    tag: 0.2.1
+    tag: 0.4.0
   url: oci://ghcr.io/binaryn3xus/charts/satisfactory
 ```
 
@@ -463,7 +463,7 @@ If you are incorporating this into an existing Docker stack without cloning the 
 ```yaml
 services:
   satisfactory-server:
-    image: ghcr.io/binaryn3xus/satisfactory-server:0.2.1
+    image: ghcr.io/binaryn3xus/satisfactory-server:0.4.0
     container_name: satisfactory-server
     restart: unless-stopped
     stop_grace_period: 120s
@@ -488,7 +488,7 @@ services:
       - ./data:/config
 
   satisfactory-portal:
-    image: ghcr.io/binaryn3xus/satisfactory-portal:0.2.1
+    image: ghcr.io/binaryn3xus/satisfactory-portal:0.4.0
     container_name: satisfactory-portal
     restart: unless-stopped
     ports:
